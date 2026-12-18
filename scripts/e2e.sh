@@ -43,7 +43,7 @@ echo "== запуск (тестовый сайт + dns-cards)"
 
 health="$(curl -fsS "$BASE/health")"
 echo "health: $health"
-[ "$health" = '{"status":"ok","worker":true}' ] || fail "неожиданный ответ /health"
+[ "$health" = '{"status":"ok","worker":true,"browser":true}' ] || fail "неожиданный ответ /health"
 
 echo "== загрузка шапки"
 code="$(curl -sS -o /dev/null -w '%{http_code}' -F 'name=Тест' \

@@ -28,8 +28,12 @@
 docker compose up -d --build
 docker compose ps            # STATUS должен стать «healthy» (до ~1 мин)
 curl -s http://localhost:8000/health
-# {"status":"ok","worker":true}
+# {"status":"ok","worker":true,"browser":true}
 ```
+
+`"browser": false` (и HTTP 503) — последний запуск Chromium не удался; обработчик
+повторяет запуск с нарастающей паузой (до 30 с), строки очереди при этом ждут, а не
+помечаются ошибкой. До первого запуска браузера поле равно `true`.
 
 Интерфейс: `http://<сервер>:8000/`.
 
@@ -190,8 +194,8 @@ docker compose exec dns-cards soffice --headless --convert-to pdf --outdir /tmp 
 (см. «Восстановление»).
 
 **Контейнер «unhealthy».** `docker compose logs --tail 100 dns-cards`; healthcheck
-считает сервис неработоспособным, если не отвечает `/health` или остановился обработчик
-очереди. `docker compose restart dns-cards` — задания продолжатся после запуска.
+считает сервис неработоспособным, если не отвечает `/health`, остановился обработчик
+очереди или не удался последний запуск браузера (`"browser": false`, HTTP 503). `docker compose restart dns-cards` — задания продолжатся после запуска.
 
 ## Сквозная проверка (e2e)
 

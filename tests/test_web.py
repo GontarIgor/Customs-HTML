@@ -139,7 +139,7 @@ def test_unknown_job_404(client):
 def test_pages_render(client):
     assert client.get("/").status_code == 200
     assert client.get("/headers").status_code == 200
-    assert client.get("/health").json() == {"status": "ok", "worker": False}
+    assert client.get("/health").json() == {"status": "ok", "worker": False, "browser": True}
     assert client.get("/static/app.js").status_code == 200
 
 
@@ -337,3 +337,10 @@ def test_zip_and_xlsx_nothing_ready_russian_message(client):
         assert resp.status_code == 404
         assert "Готовых карточек пока нет" in resp.text
         assert resp.headers["content-type"].startswith("text/plain")
+
+
+def test_health_reports_browser_launch_failure(client):
+    client.app.state.worker.browser_ok = False
+    r = client.get("/health")
+    assert r.status_code == 503
+    assert r.json() == {"status": "error", "worker": False, "browser": False}

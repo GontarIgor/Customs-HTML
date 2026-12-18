@@ -17,6 +17,8 @@ log = logging.getLogger(__name__)
 
 MAX_CONSECUTIVE_ERRORS = 3
 CLEANUP_INTERVAL = 3600
+BACKOFF_START = 1
+BACKOFF_MAX = 30
 HEADER_MISSING = "Файл шапки не найден"
 
 
@@ -26,11 +28,16 @@ def short_message(error) -> str:
 
 
 class Worker:
-    def __init__(self, db, s, fetcher_factory, sleep=time.sleep):
+    def __init__(self, db, s, fetcher_factory, sleep=None):
         self.db = db
         self.s = s
         self.fetcher_factory = fetcher_factory
-        self.sleep = sleep
+        self._stopped = threading.Event()
+        self.sleep = sleep or self._interruptible_sleep
+        self._backoff = 0
+        # Итог последнего запуска браузера (для /health).
+        self.browser_ok = True
+        self.browser_error = ""
         self._fetcher = None
         self._wake = threading.Event()
         self._stop = False
@@ -46,6 +53,7 @@ class Worker:
             return
         self.db.reset_running()
         self._stop = False
+        self._stopped.clear()
         self._thread = threading.Thread(target=self._loop, name="worker", daemon=True)
         self._thread.start()
 
@@ -54,6 +62,7 @@ class Worker:
 
     def stop(self) -> None:
         self._stop = True
+        self._stopped.set()
         self._wake.set()
         thread = self._thread
         if thread and thread is not threading.current_thread():
@@ -71,15 +80,25 @@ class Worker:
                 if time.monotonic() - self._last_cleanup >= CLEANUP_INTERVAL or not self._last_cleanup:
                     self._last_cleanup = time.monotonic()
                     self.cleanup()
-                item = self.db.claim_next()
-                if item is None:
+                if self.db.next_item() is None:
+                    self._backoff = 0
                     self._wake.wait(1)
                     self._wake.clear()
                     continue
-                self._process(item)
+                # Браузер запускается до взятия строки: при сбое запуска строки не портятся.
+                self._get_fetcher()
+                item = self.db.claim_next()
+                if item is not None:
+                    self._process(item)
+                self._backoff = 0
             except Exception:
                 log.exception("Ошибка в цикле обработчика")
-                self._wake.wait(1)
+                self._wake.clear()
+                self._backoff = min(BACKOFF_MAX, self._backoff * 2 or BACKOFF_START)
+                self.sleep(self._backoff)
+
+    def _interruptible_sleep(self, seconds: float) -> None:
+        self._stopped.wait(seconds)
 
     # --- хранение
     def cleanup(self) -> None:
@@ -108,8 +127,20 @@ class Worker:
     def _get_fetcher(self):
         if self._fetcher is None:
             fetcher = self.fetcher_factory()
-            fetcher.start()
+            try:
+                fetcher.start()
+            except Exception as error:
+                self.browser_ok = False
+                self.browser_error = short_message(error)
+                log.error("Не удалось запустить браузер: %s", self.browser_error)
+                try:
+                    fetcher.close()
+                except Exception:
+                    pass
+                raise
             self._fetcher = fetcher
+            self.browser_ok = True
+            self.browser_error = ""
         return self._fetcher
 
     def _pause(self) -> None:

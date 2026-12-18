@@ -146,7 +146,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         worker = request.app.state.worker
         thread = getattr(worker, "_thread", None)
         alive = bool(request.app.state.settings.worker_enabled and thread and thread.is_alive())
-        return {"status": "ok", "worker": alive}
+        browser = bool(getattr(worker, "browser_ok", True))  # False — последний запуск браузера не удался
+        if not browser:
+            return JSONResponse({"status": "error", "worker": alive, "browser": False}, status_code=503)
+        return {"status": "ok", "worker": alive, "browser": True}
 
     # --- главная и создание задания
     @app.get("/", response_class=HTMLResponse)

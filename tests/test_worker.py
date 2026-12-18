@@ -381,3 +381,69 @@ def test_job_with_purged_header_fails_clearly(db, worker_factory):
     run_until_idle(worker_factory())
     item = db.items(j)[0]
     assert item["status"] == "err" and item["message"] == "Файл шапки не найден"
+
+
+def _run_until_sleeps(w, n):
+    sleeps = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) >= n:
+            w._stop = True
+    w.sleep = fake_sleep
+    w.start()
+    w._thread.join(timeout=10)
+    assert not w._thread.is_alive()
+    return sleeps
+
+
+def test_persistent_loop_error_backs_off(db, worker_factory, monkeypatch):
+    calls = []
+
+    def broken():
+        calls.append(1)
+        raise RuntimeError("БД недоступна")
+    monkeypatch.setattr(db, "next_item", broken)
+    w = worker_factory()
+    w.cleanup = lambda: None
+    w.wake()
+    sleeps = _run_until_sleeps(w, 7)
+    assert sleeps == [1, 2, 4, 8, 16, 30, 30]
+    assert len(calls) == 7
+    assert not w._wake.is_set()
+
+
+def test_browser_launch_failure_backs_off_without_failing_items(db, settings, fetchers):
+    class Broken(FakeFetcher):
+        def start(self):
+            raise RuntimeError("Executable doesn't exist")
+
+    def factory():
+        f = Broken()
+        fetchers.append(f)
+        return f
+    j = db.create_job(["1", "2"], "ip", None)
+    w = Worker(db, settings, factory)
+    assert w.browser_ok
+    sleeps = _run_until_sleeps(w, 3)
+    assert sleeps == [1, 2, 4]
+    assert [i["status"] for i in db.items(j)] == ["wait", "wait"]
+    assert w.browser_ok is False and "Executable" in w.browser_error
+
+
+def test_browser_ok_after_successful_launch(db, worker_factory):
+    db.create_job(["1"], "ip", None)
+    w = worker_factory()
+    w.browser_ok = False
+    run_until_idle(w)
+    assert w.browser_ok is True
+
+
+def test_default_sleep_interrupted_by_stop(db, settings):
+    w = Worker(db, settings, FakeFetcher)
+    t = threading.Thread(target=w.sleep, args=(30,))
+    started = time.monotonic()
+    t.start()
+    w.stop()
+    t.join(timeout=5)
+    assert not t.is_alive() and time.monotonic() - started < 5
