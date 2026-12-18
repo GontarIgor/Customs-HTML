@@ -29,7 +29,7 @@ def _cell(item: dict, field: str):
 def _safe(value):
     if isinstance(value, str):
         value = ILLEGAL_CHARACTERS_RE.sub("", value)
-        if value.startswith(("=", "+", "-", "@")):
+        if value.startswith("="):  # формула; «-20 °C» и «+7 …» остаются как есть
             value = "'" + value
     return value
 
