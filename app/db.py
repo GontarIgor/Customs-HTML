@@ -114,6 +114,25 @@ class Db:
             "SELECT i.* FROM items i JOIN jobs j ON j.id=i.job_id WHERE i.status='wait' "
             "ORDER BY j.created_at, j.rowid, i.pos LIMIT 1")
 
+    def claim_next(self):
+        """Атомарно берёт старейшую строку wait и ставит ей run."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT i.* FROM items i JOIN jobs j ON j.id=i.job_id WHERE i.status='wait' "
+                "ORDER BY j.created_at, j.rowid, i.pos LIMIT 1").fetchone()
+            if row is None:
+                return None
+            cur = self._conn.execute(
+                "UPDATE items SET status='run', message='' WHERE job_id=? AND pos=? AND status='wait'",
+                (row["job_id"], row["pos"]))
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            item = dict(row)
+            item["status"] = "run"
+            item["message"] = ""
+            return item
+
     def set_item(self, job_id: str, pos: int, **fields) -> None:
         bad = set(fields) - ITEM_FIELDS
         if bad:

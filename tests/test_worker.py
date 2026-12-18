@@ -25,12 +25,14 @@ class FakeFetcher:
         self.started = False
         self.closed = False
         self.log = log if log is not None else []
+        self.close_thread = None
 
     def start(self):
         self.started = True
 
     def close(self):
         self.closed = True
+        self.close_thread = threading.get_ident()
 
     def fetch(self, code):
         self.log.append(code)
@@ -230,3 +232,40 @@ def test_fetcher_closed_on_stop(db, worker_factory, fetchers):
     db.create_job(["1"], "ip", None)
     run_until_idle(worker_factory())
     assert fetchers[0].closed
+
+
+def test_fetcher_closed_in_worker_thread(db, worker_factory, fetchers):
+    db.create_job(["1"], "ip", None)
+    w = worker_factory()
+    run_until_idle(w)
+    assert fetchers[0].closed
+    assert fetchers[0].close_thread != threading.get_ident()
+    assert fetchers[0].close_thread is not None
+
+
+def test_photos_found_counts_urls_not_loaded(db, worker_factory):
+    j = db.create_job(["1"], "ip", None)
+
+    class TwoUrls(FakeFetcher):
+        def fetch(self, code):
+            info = super().fetch(code)
+            bad = "https://dns-shop.ru/i/bad.jpg"
+            info["images"] = info["images"] + [bad]
+            info["_image_bytes"][bad] = "HTTP 404"
+            return info
+
+    w = Worker(db, worker_factory().s, TwoUrls, sleep=lambda s: None)
+    run_until_idle(w)
+    item = db.items(j)[0]
+    assert item["status"] == "ok"
+    assert (item["photos_found"], item["photos_loaded"]) == (2, 1)
+
+
+def test_claim_next_is_atomic_and_respects_stop(db):
+    j = db.create_job(["1", "2"], "ip", None)
+    item = db.claim_next()
+    assert item["pos"] == 0 and item["status"] == "run"
+    assert db.items(j)[0]["status"] == "run"
+    db.stop_job(j)
+    assert db.claim_next() is None
+    assert [i["status"] for i in db.items(j)] == ["run", "stopped"]

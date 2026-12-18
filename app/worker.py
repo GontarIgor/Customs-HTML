@@ -56,15 +56,20 @@ class Worker:
         thread = self._thread
         if thread and thread is not threading.current_thread():
             thread.join(timeout=30)
-        self._close_fetcher()
 
     def _loop(self) -> None:
+        try:
+            self._run_loop()
+        finally:
+            self._close_fetcher()  # в том же потоке, где браузер был создан
+
+    def _run_loop(self) -> None:
         while not self._stop:
             try:
                 if time.monotonic() - self._last_cleanup >= CLEANUP_INTERVAL or not self._last_cleanup:
                     self._last_cleanup = time.monotonic()
                     self.cleanup()
-                item = self.db.next_item()
+                item = self.db.claim_next()
                 if item is None:
                     self._wake.wait(1)
                     self._wake.clear()
@@ -105,7 +110,6 @@ class Worker:
 
     def _process(self, item: dict) -> None:
         job_id, pos, sku = item["job_id"], item["pos"], item["sku"]
-        self.db.set_item(job_id, pos, status="run", message="")
         failed = False
         try:
             fields = self._build(job_id, sku)
@@ -145,14 +149,13 @@ class Worker:
         images, errors, _dups = prepare_pictures(raw, info.get("images") or [], self.s.max_image_pixels)
         report = list(info.get("image_report") or []) + errors
         self._save_images_report(job_id, sku, report)
-        pictures = images
         path = self.job_dir(job_id) / "pdf" / f"{safe_filename(sku)}.pdf"
-        save_product_pdf(info, path, pictures, header_pdf)
+        save_product_pdf(info, path, images, header_pdf)
         public = {k: v for k, v in info.items() if not str(k).startswith("_")}
         return {
             "name": info.get("name") or "",
-            "photos_found": len(images),
-            "photos_loaded": len(pictures),
+            "photos_found": len(info.get("images") or []),
+            "photos_loaded": len(images),
             "docs_json": json.dumps(info.get("documents") or [], ensure_ascii=False),
             "data_json": json.dumps(public, ensure_ascii=False),
         }
