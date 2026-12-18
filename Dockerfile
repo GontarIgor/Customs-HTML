@@ -42,6 +42,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
 # Chromium и headless shell из официального образа Playwright той же версии.
+# Номер сборки 1243 соответствует playwright==1.63.0 (requirements.txt): при смене версии обновить оба.
 COPY --from=browsers /ms-playwright/chromium-1243 /ms-playwright/chromium-1243
 COPY --from=browsers /ms-playwright/chromium_headless_shell-1243 /ms-playwright/chromium_headless_shell-1243
 

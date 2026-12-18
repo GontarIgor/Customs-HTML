@@ -5,7 +5,8 @@
 #
 # Переменные: E2E_PORT (порт на хосте, по умолчанию 18000), E2E_TIMEOUT
 # (секунд на задание, 240), BUILD_CA (путь к корневому сертификату
-# HTTPS-прокси, если образ нужно собрать за таким прокси).
+# HTTPS-прокси, если образ нужно собрать за таким прокси), E2E_REBUILD=1
+# (пересобрать образ, даже если он уже есть).
 # Код выхода 0 — всё прошло, иначе — ошибка. Окружение удаляется в конце.
 set -euo pipefail
 
@@ -32,9 +33,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if ! docker image inspect dns-cards:1.0 >/dev/null 2>&1; then
+if [ "${E2E_REBUILD:-0}" = "1" ] || ! docker image inspect dns-cards:1.0 >/dev/null 2>&1; then
     echo "== сборка образа"
-    docker build ${BUILD_CA:+--secret "id=build_ca,src=$BUILD_CA"} -t dns-cards:1.0 .
+    build_args=()
+    if [ -n "${BUILD_CA:-}" ]; then build_args+=(--secret "id=build_ca,src=${BUILD_CA}"); fi
+    docker build "${build_args[@]}" -t dns-cards:1.0 .
 fi
 
 echo "== запуск (тестовый сайт + dns-cards)"
