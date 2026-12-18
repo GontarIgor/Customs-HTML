@@ -329,11 +329,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         header = state.db.get_header(header_id)
         if header is None:
             raise HTTPException(404)
+        # Мягкое удаление: файл стирает Worker.cleanup, когда задания на него больше не ссылаются.
         state.db.delete_header(header_id)
-        base = (Path(state.settings.data_dir) / "headers").resolve()
-        folder = Path(header["pdf_path"]).resolve().parent
-        if folder.parent == base:
-            shutil.rmtree(folder, ignore_errors=True)
         return RedirectResponse("/headers", status_code=303)
 
     return app

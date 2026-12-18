@@ -288,3 +288,19 @@ def test_api_has_top_level_counts(client, finished_job):
     body = client.get(f"/api/jobs/{finished_job}").json()
     assert body["counts"] == body["job"]["counts"]
     assert body["counts"]["ok"] == 2 and body["counts"]["err"] == 1
+
+
+def test_header_delete_keeps_file_for_existing_jobs(client):
+    client.post("/headers", files={"file": ("h.pdf", pdf_bytes(), "application/pdf")},
+                data={"name": "Общая"}, follow_redirects=False)
+    db = client.app.state.db
+    header = db.list_headers()[0]
+    r = client.post("/jobs", data={"skus": "111", "header_id": str(header["id"])}, follow_redirects=False)
+    job_id = r.headers["location"].rsplit("/", 1)[1]
+    assert client.post(f"/headers/{header['id']}/delete", follow_redirects=False).status_code == 303
+    assert Path(header["pdf_path"]).is_file()
+    assert db.job(job_id)["header_id"] == header["id"]
+    assert "Общая" not in client.get("/").text
+    r = client.post("/jobs", data={"skus": "111", "header_id": str(header["id"])})
+    assert r.status_code == 400 and "Выбранная шапка не найдена" in r.text
+    assert client.post(f"/headers/{header['id']}/delete").status_code == 404

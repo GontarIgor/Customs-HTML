@@ -269,3 +269,115 @@ def test_claim_next_is_atomic_and_respects_stop(db):
     db.stop_job(j)
     assert db.claim_next() is None
     assert [i["status"] for i in db.items(j)] == ["run", "stopped"]
+
+
+def _header_file(settings, name="hh"):
+    folder = settings.data_dir / "headers" / name
+    folder.mkdir(parents=True)
+    path = folder / "h.pdf"
+    path.write_bytes(b"%PDF")
+    return path
+
+
+def test_header_soft_delete_keeps_jobs(db, settings):
+    path = _header_file(settings)
+    h = db.add_header("h", path)
+    j = db.create_job(["1"], "ip", h)
+    db.delete_header(h)
+    assert db.list_headers() == []
+    assert db.get_header(h) is None
+    assert db.get_header(h, include_deleted=True)["pdf_path"] == str(path)
+    assert db.job(j)["header_id"] == h
+
+
+def test_headers_migration_adds_deleted_column(settings):
+    import sqlite3
+    path = settings.data_dir / "old.db"
+    path.parent.mkdir(parents=True)
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE headers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, "
+                 "pdf_path TEXT NOT NULL, created_at TEXT NOT NULL)")
+    conn.execute("INSERT INTO headers(name, pdf_path, created_at) VALUES('a', '/x.pdf', 't')")
+    conn.commit()
+    conn.close()
+    db = Db(path)
+    assert [h["name"] for h in db.list_headers()] == ["a"]
+    db.delete_header(db.list_headers()[0]["id"])
+    assert db.list_headers() == []
+
+
+def test_deleted_header_still_used_by_existing_job(db, worker_factory, settings, monkeypatch):
+    path = _header_file(settings)
+    seen = {}
+
+    def fake(info, p, pictures, header_pdf, *a, **k):
+        seen["header"] = header_pdf
+        p.write_bytes(b"x")
+    monkeypatch.setattr(worker_mod, "save_product_pdf", fake)
+    h = db.add_header("h", path)
+    j = db.create_job(["1"], "ip", h)
+    db.delete_header(h)
+    run_until_idle(worker_factory())
+    assert db.items(j)[0]["status"] == "ok" and seen["header"] == path
+
+
+def test_cleanup_removes_deleted_header_folder_only_when_unreferenced(db, worker_factory, settings):
+    path = _header_file(settings)
+    h = db.add_header("h", path)
+    j = db.create_job(["1"], "ip", h)
+    db.delete_header(h)
+    w = worker_factory()
+    w.cleanup()
+    assert path.parent.exists()
+    past = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+    db._exec("UPDATE jobs SET created_at=? WHERE id=?", (past, j))
+    w.cleanup()
+    assert db.job(j) is None
+    assert not path.parent.exists()
+    assert db.get_header(h, include_deleted=True) is None
+
+
+def test_cleanup_keeps_active_header_folder(db, worker_factory, settings):
+    path = _header_file(settings)
+    db.add_header("h", path)
+    worker_factory().cleanup()
+    assert path.exists()
+
+
+def test_failed_pdf_leaves_no_partial_file(db, worker_factory, settings, monkeypatch):
+    def partial(info, p, *a, **k):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"%PDF-partial")
+        raise RuntimeError("сбой сборки")
+    monkeypatch.setattr(worker_mod, "save_product_pdf", partial)
+    j = db.create_job(["1"], "ip", None)
+    run_until_idle(worker_factory())
+    assert db.items(j)[0]["status"] == "err"
+    pdf_dir = settings.data_dir / "jobs" / j / "pdf"
+    assert not pdf_dir.exists() or list(pdf_dir.iterdir()) == []
+
+
+def test_failed_rebuild_keeps_previous_pdf(db, worker_factory, settings, monkeypatch):
+    j = db.create_job(["1"], "ip", None)
+    run_until_idle(worker_factory())
+    final = settings.data_dir / "jobs" / j / "pdf" / "1.pdf"
+    good = final.read_bytes()
+
+    def partial(info, p, *a, **k):
+        p.write_bytes(b"broken")
+        raise RuntimeError("сбой сборки")
+    monkeypatch.setattr(worker_mod, "save_product_pdf", partial)
+    db.set_item(j, 0, status="err")
+    db.retry_failed(j)
+    run_until_idle(worker_factory())
+    assert final.read_bytes() == good
+    assert sorted(p.name for p in final.parent.iterdir()) == ["1.pdf"]
+
+
+def test_job_with_purged_header_fails_clearly(db, worker_factory):
+    j = db.create_job(["1"], "ip", None)
+    db._exec("PRAGMA foreign_keys=OFF")
+    db._exec("UPDATE jobs SET header_id=999 WHERE id=?", (j,))
+    run_until_idle(worker_factory())
+    item = db.items(j)[0]
+    assert item["status"] == "err" and item["message"] == "Файл шапки не найден"

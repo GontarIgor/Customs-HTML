@@ -1,8 +1,10 @@
 """Фоновый поток: одна общая очередь, один браузер, общая пауза."""
 import json
 import logging
+import os
 import random
 import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -83,6 +85,13 @@ class Worker:
     def cleanup(self) -> None:
         for job_id in self.db.delete_jobs_older(self.s.retention_days):
             shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
+        # Папка удалённой шапки стирается, только когда на неё не ссылается ни одно задание.
+        base = (Path(self.s.data_dir) / "headers").resolve()
+        for header in self.db.unused_deleted_headers():
+            folder = Path(header["pdf_path"]).resolve().parent
+            if folder.parent == base:
+                shutil.rmtree(folder, ignore_errors=True)
+            self.db.purge_header(header["id"])
 
     def job_dir(self, job_id: str) -> Path:
         return Path(self.s.data_dir) / "jobs" / job_id
@@ -132,7 +141,7 @@ class Worker:
         header_pdf = None
         job = self.db.job(job_id)
         if job and job["header_id"] is not None:
-            header = self.db.get_header(job["header_id"])
+            header = self.db.get_header(job["header_id"], include_deleted=True)
             header_pdf = Path(header["pdf_path"]) if header else None
             if header_pdf is None or not header_pdf.is_file():
                 raise RuntimeError(HEADER_MISSING)
@@ -149,8 +158,8 @@ class Worker:
         images, errors, _dups = prepare_pictures(raw, info.get("images") or [], self.s.max_image_pixels)
         report = list(info.get("image_report") or []) + errors
         self._save_images_report(job_id, sku, report)
-        path = self.job_dir(job_id) / "pdf" / f"{safe_filename(sku)}.pdf"
-        save_product_pdf(info, path, images, header_pdf)
+        self._save_pdf_atomic(info, self.job_dir(job_id) / "pdf" / f"{safe_filename(sku)}.pdf",
+                              images, header_pdf)
         public = {k: v for k, v in info.items() if not str(k).startswith("_")}
         return {
             "name": info.get("name") or "",
@@ -159,6 +168,21 @@ class Worker:
             "docs_json": json.dumps(info.get("documents") or [], ensure_ascii=False),
             "data_json": json.dumps(public, ensure_ascii=False),
         }
+
+    @staticmethod
+    def _save_pdf_atomic(info, path: Path, images, header_pdf) -> None:
+        """Собирает PDF во временный файл (с точкой — не попадёт в ZIP) и только потом подменяет."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".pdf", dir=path.parent)
+        os.close(fd)
+        temp = Path(name)
+        try:
+            save_product_pdf(info, temp, images, header_pdf)
+            os.replace(temp, path)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            temp.with_suffix(".tmp.pdf").unlink(missing_ok=True)  # остаток stamp_header
+            raise
 
     # --- отчёты
     def _save_images_report(self, job_id: str, sku: str, report: list) -> None:

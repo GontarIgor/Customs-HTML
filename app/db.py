@@ -9,7 +9,7 @@ from pathlib import Path
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS headers(
     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
-    pdf_path TEXT NOT NULL, created_at TEXT NOT NULL);
+    pdf_path TEXT NOT NULL, created_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS jobs(
     id TEXT PRIMARY KEY, created_at TEXT NOT NULL, client_ip TEXT,
     header_id INTEGER REFERENCES headers(id), status TEXT NOT NULL DEFAULT 'active');
@@ -43,6 +43,9 @@ class Db:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
+            columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(headers)")}
+            if "deleted" not in columns:  # БД предыдущей версии
+                self._conn.execute("ALTER TABLE headers ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
 
     def close(self) -> None:
@@ -172,11 +175,21 @@ class Db:
         return cur.lastrowid
 
     def list_headers(self) -> list[dict]:
-        return self._all("SELECT * FROM headers ORDER BY id DESC")
+        return self._all("SELECT * FROM headers WHERE deleted=0 ORDER BY id DESC")
 
-    def get_header(self, header_id):
-        return self._one("SELECT * FROM headers WHERE id=?", (header_id,))
+    def get_header(self, header_id, include_deleted=False):
+        sql = "SELECT * FROM headers WHERE id=?" + ("" if include_deleted else " AND deleted=0")
+        return self._one(sql, (header_id,))
 
     def delete_header(self, header_id) -> None:
-        self._exec("UPDATE jobs SET header_id=NULL WHERE header_id=?", (header_id,))
-        self._exec("DELETE FROM headers WHERE id=?", (header_id,))
+        """Мягкое удаление: существующие задания продолжают использовать шапку."""
+        self._exec("UPDATE headers SET deleted=1 WHERE id=?", (header_id,))
+
+    def unused_deleted_headers(self) -> list[dict]:
+        return self._all(
+            "SELECT * FROM headers h WHERE deleted=1 "
+            "AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.header_id=h.id)")
+
+    def purge_header(self, header_id) -> None:
+        self._exec("DELETE FROM headers WHERE id=? AND deleted=1 "
+                   "AND NOT EXISTS(SELECT 1 FROM jobs WHERE header_id=?)", (header_id, header_id))
