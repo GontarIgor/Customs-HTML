@@ -234,7 +234,8 @@ def test_main_page_redirect_to_disallowed_host_gives_short_error(fetcher, site):
     with pytest.raises(FetchError) as exc:
         fetcher.fetch("3")
     assert exc.value.short_message == "Сайт перенаправил на запрещённый адрес"
-    assert "localhost" not in site.hosts
+    # страницы Chromium загружает сам: запрос по редиректу может уйти,
+    # но ответ отбрасывается
 
 
 def test_subpage_redirect_to_disallowed_host_skipped(fetcher, site):
@@ -246,7 +247,6 @@ def test_subpage_redirect_to_disallowed_host_skipped(fetcher, site):
     assert info["name"].startswith("Пылесос Тест")
     assert len(info["characteristics"]) == 3  # с основной страницы
     assert not any("manual-full" in d["url"] for d in info["documents"])
-    assert "localhost" not in site.hosts
 
 
 def test_subresource_to_disallowed_host_blocked(fetcher, site):
@@ -266,3 +266,42 @@ def test_second_redirect_hop_to_disallowed_host_discarded(fetcher, site):
     site.add("/hop1.jpg", b"", status=302, Location="/hop2.jpg")
     site.add("/hop2.jpg", b"", status=302, Location=target)
     assert fetcher.browser.download(f"{site.base}/hop1.jpg") == "адрес запрещён"
+
+
+def test_page_navigation_is_native_not_route_fetch(fetcher, site, monkeypatch):
+    from playwright.sync_api import Route
+
+    calls = []
+    original = Route.fetch
+
+    def spy(self, *args, **kwargs):
+        calls.append((self.request.url, kwargs.get("timeout")))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Route, "fetch", spy)
+    info = fetcher.fetch("5063510")
+    fetched = [url for url, _ in calls]
+    assert not any("/catalog/" in u or "/product/" in u for u in fetched)
+    assert any("photo2" in u for u in fetched)
+    assert all(t == fetcher.browser.t.download for _, t in calls)
+    assert info["name"]
+
+
+def test_blocked_navigation_logged_once_and_subresources_at_debug(fetcher, site, caplog):
+    import logging
+
+    html = (
+        "<html><head><script type=\"application/ld+json\">"
+        '{"@type":"Product","name":"Т"}</script></head><body>'
+        f'<img src="{_localhost(site)}/a.jpg"></body></html>'
+    )
+    site.add("/catalog/i6/", html)
+    target = _localhost(site) + "/x.jpg"
+    site.add("/r6.jpg", b"", status=302, Location=target)
+    with caplog.at_level(logging.DEBUG, logger="app.core.browser"):
+        fetcher.fetch("6")
+        fetcher.browser.download(f"{site.base}/r6.jpg")
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    sub = [r for r in caplog.records if "/a.jpg" in r.getMessage()]
+    assert sub and all(r.levelno == logging.DEBUG for r in sub)
+    assert len([r for r in warnings if "/x.jpg" in r.getMessage()]) == 1

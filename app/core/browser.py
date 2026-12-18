@@ -188,7 +188,10 @@ class Browser:
         context = self._browser.new_context(locale="ru-RU")
         # Переходы основного фрейма на запрещённые адреса (в т.ч. по редиректу).
         blocked: list[str] = []
+        # Страницы, открытые для скачивания картинок (см. _download).
+        download_pages: set = set()
         context._dns_blocked = blocked
+        context._dns_download_pages = download_pages
 
         def is_main_navigation(request) -> bool:
             try:
@@ -196,10 +199,18 @@ class Browser:
             except Exception:
                 return True
 
+        def is_download(request) -> bool:
+            try:
+                return request.frame.page in download_pages
+            except Exception:
+                return False
+
         def block(request, url: str) -> None:
-            log.warning("Запрос к запрещённому адресу отклонён: %s", url[:200])
             if is_main_navigation(request):
                 blocked.append(url)
+                log.warning("Переход на запрещённый адрес отклонён: %s", url[:200])
+            else:
+                log.debug("Запрос к стороннему адресу отклонён: %s", url[:200])
 
         def guard(route):
             request = route.request
@@ -209,13 +220,14 @@ class Browser:
                     block(request, url)
                     route.abort("blockedbyclient")
                     return
-                if not request.is_navigation_request():
+                if not (request.is_navigation_request() and is_download(request)):
+                    # Страницы сайта Chromium загружает сам (как page.goto в main.py).
                     route.continue_()
                     return
-                # Playwright не перехватывает шаги редиректа, поэтому переход
-                # выполняем сами без следования редиректам и проверяем Location
-                # до того, как браузер пойдёт по нему.
-                response = route.fetch(max_redirects=0, timeout=self.t.goto)
+                # Скачивание картинки: Playwright не перехватывает шаги редиректа,
+                # поэтому запрос выполняем сами без следования редиректам и
+                # проверяем Location до того, как браузер пойдёт по нему.
+                response = route.fetch(max_redirects=0, timeout=self.t.download)
                 location = response.headers.get("location")
                 if 300 <= response.status < 400 and location:
                     target = urljoin(url, location)
@@ -232,9 +244,10 @@ class Browser:
                     pass
 
         def watch(request):
-            # Последующие шаги редиректа в route не попадают: фиксируем их здесь,
-            # такой ответ будет отброшен.
-            if not self._request_allowed(request.url):
+            # Шаги редиректа в route не попадают: фиксируем их здесь, ответ
+            # такой страницы будет отброшен (_goto). Первичные запросы уже
+            # проверены в guard.
+            if request.redirected_from is not None and not self._request_allowed(request.url):
                 block(request, request.url)
 
         context.route("**/*", guard)
@@ -289,6 +302,9 @@ class Browser:
         limit = self.s.max_download_mb * 1024 * 1024
         too_big = f"файл больше {self.s.max_download_mb} МБ"
         page = context.new_page()
+        download_pages = getattr(context, "_dns_download_pages", None)
+        if download_pages is not None:
+            download_pages.add(page)
         try:
             page.set_extra_http_headers(
                 {"Accept": "image/webp,image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5"})
@@ -310,6 +326,8 @@ class Browser:
         except Exception as error:
             return error_text(error)
         finally:
+            if download_pages is not None:
+                download_pages.discard(page)
             try:
                 page.close()
             except Exception:
