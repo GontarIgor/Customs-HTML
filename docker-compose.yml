@@ -6,7 +6,7 @@ services:
     init: true            # подбирает «зомби» Chromium и LibreOffice
     shm_size: 1gb
     ports:
-      - "8000:8000"
+      - "53085:8000"
     volumes:
       - dns-cards-data:/data
     # Песочница Chromium без --privileged и без SYS_ADMIN: профиль Docker
