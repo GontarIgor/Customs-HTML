@@ -185,7 +185,7 @@ class Browser:
     def _new_context(self):
         if self._browser is None:
             raise FetchError("Браузер не запущен")
-        context = self._browser.new_context(locale="ru-RU")
+        context = self._browser.new_context(locale="ru-RU", service_workers="block")
         # Переходы основного фрейма на запрещённые адреса (в т.ч. по редиректу).
         blocked: list[str] = []
         # Страницы, открытые для скачивания картинок (см. _download).
@@ -345,6 +345,7 @@ class Browser:
         probe = sample_url[:match.start()] + f"{match.group(1)}7/7/" + sample_url[match.end():]
         raw = self.download(probe, context)
         if not isinstance(raw, bytes):
+            self._placeholder_hashes[host] = None  # не повторять неудачную пробу для хоста
             return None
 
         result = None

@@ -305,3 +305,30 @@ def test_blocked_navigation_logged_once_and_subresources_at_debug(fetcher, site,
     sub = [r for r in caplog.records if "/a.jpg" in r.getMessage()]
     assert sub and all(r.levelno == logging.DEBUG for r in sub)
     assert len([r for r in warnings if "/x.jpg" in r.getMessage()]) == 1
+
+
+def test_context_blocks_service_workers(settings):
+    from app.core.browser import Browser
+    seen = {}
+
+    class FakePwBrowser:
+        def new_context(self, **kwargs):
+            seen.update(kwargs)
+            raise RuntimeError("stop")
+
+    b = Browser(settings, fast=True)
+    b._browser = FakePwBrowser()
+    with pytest.raises(RuntimeError):
+        b._new_context()
+    assert seen.get("service_workers") == "block"
+
+
+def test_failed_placeholder_probe_cached_per_host(settings):
+    from app.core.browser import Browser
+    calls = []
+    b = Browser(settings, fast=True)
+    b.download = lambda url, context=None: calls.append(url) or "HTTP 500"
+    url = "https://c.dns-shop.ru/thumb/st1/fit/0/0/aaa/photo1.jpg"
+    assert b._placeholder_hash(None, url) is None
+    assert b._placeholder_hash(None, url.replace("aaa", "bbb")) is None
+    assert len(calls) == 1
