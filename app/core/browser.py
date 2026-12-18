@@ -26,6 +26,7 @@ MAX_IMAGES = 12
 BLOCKED_STATUSES = {401, 403, 429}
 PLACEHOLDER_MESSAGE = "сервер вернул заглушку «Ошибка доступа»"
 DISALLOWED_MESSAGE = "адрес запрещён"
+REDIRECT_BLOCKED_MESSAGE = "Сайт перенаправил на запрещённый адрес"
 
 VIEWER_OPEN = ".product-images-slider__main-img, .product-images-slider__main"
 VIEWER_IMG = ".media-viewer-image__main-img"
@@ -63,6 +64,13 @@ class FetchError(Exception):
 
     def __str__(self) -> str:
         return self.short_message
+
+
+class BlockedRedirectError(FetchError):
+    """Страница перенаправила на адрес вне разрешённого домена."""
+
+    def __init__(self, short_message: str = REDIRECT_BLOCKED_MESSAGE):
+        super().__init__(short_message)
 
 
 def short_line(message, limit: int = 200) -> str:
@@ -143,6 +151,7 @@ class Browser:
         self._placeholder_hashes: dict[str, int | None] = {}
         parsed = urlparse(s.catalog_prefix)
         self._referer = f"{parsed.scheme}://{parsed.netloc}/"
+        self._catalog_origin = (parsed.scheme.lower(), parsed.netloc.lower())
 
     # --- жизненный цикл ---
 
@@ -176,10 +185,91 @@ class Browser:
     def _new_context(self):
         if self._browser is None:
             raise FetchError("Браузер не запущен")
-        return self._browser.new_context(locale="ru-RU")
+        context = self._browser.new_context(locale="ru-RU")
+        # Переходы основного фрейма на запрещённые адреса (в т.ч. по редиректу).
+        blocked: list[str] = []
+        context._dns_blocked = blocked
+
+        def is_main_navigation(request) -> bool:
+            try:
+                return request.is_navigation_request() and request.frame.parent_frame is None
+            except Exception:
+                return True
+
+        def block(request, url: str) -> None:
+            log.warning("Запрос к запрещённому адресу отклонён: %s", url[:200])
+            if is_main_navigation(request):
+                blocked.append(url)
+
+        def guard(route):
+            request = route.request
+            url = request.url
+            try:
+                if not self._request_allowed(url):
+                    block(request, url)
+                    route.abort("blockedbyclient")
+                    return
+                if not request.is_navigation_request():
+                    route.continue_()
+                    return
+                # Playwright не перехватывает шаги редиректа, поэтому переход
+                # выполняем сами без следования редиректам и проверяем Location
+                # до того, как браузер пойдёт по нему.
+                response = route.fetch(max_redirects=0, timeout=self.t.goto)
+                location = response.headers.get("location")
+                if 300 <= response.status < 400 and location:
+                    target = urljoin(url, location)
+                    if not self._request_allowed(target):
+                        block(request, target)
+                        route.abort("blockedbyclient")
+                        return
+                route.fulfill(response=response)
+            except Exception as error:
+                log.info("Запрос %s не выполнен: %s", url[:200], error_text(error))
+                try:
+                    route.abort("failed")
+                except Exception:
+                    pass
+
+        def watch(request):
+            # Последующие шаги редиректа в route не попадают: фиксируем их здесь,
+            # такой ответ будет отброшен.
+            if not self._request_allowed(request.url):
+                block(request, request.url)
+
+        context.route("**/*", guard)
+        context.on("request", watch)
+        return context
 
     def _allowed(self, url: str) -> bool:
         return is_allowed_url(url, self.s.allowed_domain, self.s.allow_http)
+
+    def _request_allowed(self, url: str) -> bool:
+        if url.startswith(("data:", "blob:", "about:")):
+            return True
+        if self._allowed(url):
+            return True
+        try:
+            parsed = urlparse(url)
+            return (parsed.scheme.lower(), parsed.netloc.lower()) == self._catalog_origin
+        except ValueError:
+            return False
+
+    def _goto(self, context, page, url: str, **kwargs):
+        """page.goto; редирект на запрещённый адрес → BlockedRedirectError."""
+        blocked = context._dns_blocked
+        before = len(blocked)
+        try:
+            response = page.goto(url, **kwargs)
+        except Exception:
+            if len(blocked) > before:
+                raise BlockedRedirectError() from None
+            raise
+        final = response.url if response is not None else page.url
+        if (len(blocked) > before or not self._request_allowed(final)
+                or not self._request_allowed(page.url)):
+            raise BlockedRedirectError()
+        return response
 
     # --- скачивание файлов ---
 
@@ -202,7 +292,8 @@ class Browser:
         try:
             page.set_extra_http_headers(
                 {"Accept": "image/webp,image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5"})
-            response = page.goto(url, referer=self._referer, timeout=self.t.download)
+            response = self._goto(context, page, url, referer=self._referer,
+                                  timeout=self.t.download)
             if response is None:
                 return "нет ответа от сервера"
             if not response.ok:
@@ -214,6 +305,8 @@ class Browser:
             if len(body) > limit:
                 return too_big
             return body
+        except BlockedRedirectError:
+            return DISALLOWED_MESSAGE
         except Exception as error:
             return error_text(error)
         finally:
@@ -417,7 +510,8 @@ class Browser:
         context = self._new_context()
         try:
             page = context.new_page()
-            response = page.goto(url, timeout=t.goto, wait_until="domcontentloaded")
+            response = self._goto(context, page, url, timeout=t.goto,
+                                  wait_until="domcontentloaded")
             status = response.status if response is not None else None
             if reject_blocked and status in BLOCKED_STATUSES:
                 raise FetchError(f"Сайт отклонил запрос (HTTP {status})")

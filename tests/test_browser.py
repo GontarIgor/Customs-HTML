@@ -27,6 +27,7 @@ class _Site:
     def __init__(self):
         self.routes: dict[str, tuple] = {}
         self.requests: list[str] = []
+        self.hosts: list[str] = []
         site = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -35,6 +36,7 @@ class _Site:
 
             def do_GET(self):
                 site.requests.append(self.path)
+                site.hosts.append(self.headers.get("Host", "").split(":")[0])
                 route = site.routes.get(self.path.split("?")[0])
                 if route is None:
                     self.send_response(404)
@@ -212,3 +214,55 @@ def test_no_debug_files_written(fetcher, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     fetcher.fetch("5063510")
     assert not list(tmp_path.glob("debug_*"))
+
+
+def _localhost(site) -> str:
+    # тот же сервер, но хост «localhost» не входит в allowed_domain=127.0.0.1
+    return site.base.replace("127.0.0.1", "localhost")
+
+
+def test_download_redirect_to_disallowed_host_blocked(fetcher, site):
+    target = _localhost(site) + "/thumb/st1/fit/0/0/bbb/photo2.jpg"
+    site.add("/redir.jpg", b"", status=302, Location=target)
+    result = fetcher.browser.download(f"{site.base}/redir.jpg")
+    assert result == "адрес запрещён"
+    assert "localhost" not in site.hosts
+
+
+def test_main_page_redirect_to_disallowed_host_gives_short_error(fetcher, site):
+    site.add("/catalog/i3/", b"", status=302, Location=_localhost(site) + PRODUCT_PATH)
+    with pytest.raises(FetchError) as exc:
+        fetcher.fetch("3")
+    assert exc.value.short_message == "Сайт перенаправил на запрещённый адрес"
+    assert "localhost" not in site.hosts
+
+
+def test_subpage_redirect_to_disallowed_host_skipped(fetcher, site):
+    site.add("/product/characteristics/abc123/test-pylesos/", b"", status=302,
+             Location=_localhost(site) + "/product/characteristics/abc123/test-pylesos/")
+    site.add("/product/driver/abc123/test-pylesos/", b"", status=302,
+             Location=_localhost(site) + "/product/driver/abc123/test-pylesos/")
+    info = fetcher.fetch("5063510")
+    assert info["name"].startswith("Пылесос Тест")
+    assert len(info["characteristics"]) == 3  # с основной страницы
+    assert not any("manual-full" in d["url"] for d in info["documents"])
+    assert "localhost" not in site.hosts
+
+
+def test_subresource_to_disallowed_host_blocked(fetcher, site):
+    html = (
+        "<html><head><script type=\"application/ld+json\">"
+        '{"@type":"Product","name":"Товар с чужой картинкой"}</script></head><body>'
+        f'<img src="{_localhost(site)}/thumb/st1/fit/0/0/bbb/photo2.jpg"></body></html>'
+    )
+    site.add("/catalog/i4/", html)
+    info = fetcher.fetch("4")
+    assert info["name"] == "Товар с чужой картинкой"
+    assert "localhost" not in site.hosts
+
+
+def test_second_redirect_hop_to_disallowed_host_discarded(fetcher, site):
+    target = _localhost(site) + "/thumb/st1/fit/0/0/bbb/photo2.jpg"
+    site.add("/hop1.jpg", b"", status=302, Location="/hop2.jpg")
+    site.add("/hop2.jpg", b"", status=302, Location=target)
+    assert fetcher.browser.download(f"{site.base}/hop1.jpg") == "адрес запрещён"

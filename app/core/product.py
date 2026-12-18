@@ -6,7 +6,7 @@
 import logging
 
 from app.config import Settings
-from app.core.browser import Browser, FetchError, error_text
+from app.core.browser import BlockedRedirectError, Browser, FetchError, error_text
 from app.core.parse import (
     DOC_LINK_SELECTOR,
     SPEC_SELECTOR,
@@ -85,11 +85,16 @@ class ProductFetcher:
 
         chars_url = characteristics_url(final_url)
         if self._allowed(chars_url):
-            chars = self.browser.load_page(
-                chars_url, wait_selector=SPEC_SELECTOR, scroll=True, expand=True)
-            page_chars = parse_characteristics(chars.html)
-            if page_chars and len(page_chars) >= main_count:
-                info["characteristics"] = page_chars
+            try:
+                chars = self.browser.load_page(
+                    chars_url, wait_selector=SPEC_SELECTOR, scroll=True, expand=True)
+            except BlockedRedirectError:
+                log.warning("Страница характеристик %s перенаправила на запрещённый адрес",
+                            chars_url)
+            else:
+                page_chars = parse_characteristics(chars.html)
+                if page_chars and len(page_chars) >= main_count:
+                    info["characteristics"] = page_chars
         else:
             log.warning("Адрес характеристик не разрешён: %s", chars_url)
 
