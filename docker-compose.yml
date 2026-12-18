@@ -7,6 +7,16 @@ services:
     restart: unless-stopped
     init: true            # подбирает «зомби» Chromium и LibreOffice
     shm_size: 1gb
+    # Ограничения, чтобы сбой браузера или LibreOffice не занял весь сервер.
+    mem_limit: ${MEM_LIMIT:-4g}
+    cpus: ${CPU_LIMIT:-2}
+    pids_limit: ${PIDS_LIMIT:-512}
+    # Журнал Docker: не больше 3 файлов по 10 МБ.
+    logging:
+      driver: json-file
+      options:
+        max-size: ${LOG_MAX_SIZE:-10m}
+        max-file: "${LOG_MAX_FILE:-3}"
     ports:
       - "${HOST_BIND:-0.0.0.0}:${HOST_PORT:-53085}:8000"
     volumes:
