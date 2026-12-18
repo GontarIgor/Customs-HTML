@@ -22,3 +22,4 @@ tr.st-err td { color: #a30000; }
 tr.st-ok td:nth-child(2) { color: #1b7f2a; }
 ul { margin: 4px 0; padding-left: 18px; }
 @media (max-width: 720px) { main { padding: 8px; } th, td { padding: 4px; font-size: 13px; } }
+[hidden] { display: none !important; }

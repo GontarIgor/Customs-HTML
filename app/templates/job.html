@@ -9,8 +9,8 @@
 <div class="actions">
   <form method="post" action="/jobs/{{ job.id }}/stop"><button type="submit">Остановить</button></form>
   <form method="post" action="/jobs/{{ job.id }}/retry"><button type="submit">Повторить ошибочные</button></form>
-  <a class="button" href="/jobs/{{ job.id }}/zip">Скачать всё (ZIP)</a>
-  <a class="button" href="/jobs/{{ job.id }}/xlsx">Таблица Excel</a>
+  <a class="button" id="zip-link" href="/jobs/{{ job.id }}/zip">Скачать всё (ZIP)</a>
+  <a class="button" id="xlsx-link" href="/jobs/{{ job.id }}/xlsx">Таблица Excel</a>
 </div>
 <table id="items" data-job="{{ job.id }}" data-allow-http="{{ 1 if allow_http else 0 }}">
   <thead><tr><th>SKU</th><th>Статус</th><th>Название / сообщение</th><th>Фото</th><th>Документация</th><th>PDF</th></tr></thead>
