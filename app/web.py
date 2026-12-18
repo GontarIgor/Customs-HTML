@@ -9,6 +9,7 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from starlette.concurrency import run_in_threadpool
 from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -159,7 +160,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if content:
                     if not file.filename.lower().endswith(".xlsx"):
                         raise UserError("Поддерживается только формат .xlsx.")
-                    text += "\n" + read_xlsx_skus(content)
+                    text += "\n" + await run_in_threadpool(read_xlsx_skus, content)
         except UserError as error:
             return index_page(request, error.message, 400, skus)
         valid, invalid = parse_sku_list(text)
@@ -210,7 +211,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                           "name": row["name"], "photos_found": row["photos_found"],
                           "photos_loaded": row["photos_loaded"], "docs": docs, "pdf": pdf})
         public = {k: job[k] for k in ("id", "created_at", "client_ip", "header_id", "state", "counts")}
-        return JSONResponse({"job": public, "items": items})
+        return JSONResponse({"job": public, "items": items, "counts": job["counts"]})
 
     @app.post("/jobs/{job_id}/stop")
     def stop(request: Request, job_id: str):
@@ -312,7 +313,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         src = folder / safe_upload_name(file.filename)
         try:
             src.write_bytes(content)
-            pdf_path = prepare_header(src, folder)
+            pdf_path = await run_in_threadpool(prepare_header, src, folder)
         except HeaderError as error:
             shutil.rmtree(folder, ignore_errors=True)
             return headers_page(request, str(error), 400, name)

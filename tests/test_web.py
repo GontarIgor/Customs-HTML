@@ -239,3 +239,52 @@ def test_stop_and_retry(client):
     client.post(job_url + "/retry", follow_redirects=False)
     api = client.get("/api" + job_url).json()
     assert api["job"]["counts"]["wait"] == 2
+
+
+def test_header_conversion_runs_off_event_loop(client, monkeypatch):
+    import asyncio
+    import app.web as web
+    seen = {}
+    real = web.prepare_header
+
+    def spy(src, work_dir):
+        try:
+            asyncio.get_running_loop()
+            seen["on_loop"] = True
+        except RuntimeError:
+            seen["on_loop"] = False
+        return real(src, work_dir)
+
+    monkeypatch.setattr(web, "prepare_header", spy)
+    r = client.post("/headers", files={"file": ("h.pdf", pdf_bytes(), "application/pdf")},
+                    data={"name": "x"}, follow_redirects=False)
+    assert r.status_code == 303
+    assert seen == {"on_loop": False}
+
+
+def test_xlsx_parse_runs_off_event_loop(client, monkeypatch):
+    import asyncio
+    import app.web as web
+    seen = {}
+    real = web.read_xlsx_skus
+
+    def spy(content):
+        try:
+            asyncio.get_running_loop()
+            seen["on_loop"] = True
+        except RuntimeError:
+            seen["on_loop"] = False
+        return real(content)
+
+    monkeypatch.setattr(web, "read_xlsx_skus", spy)
+    data = xlsx_bytes([["sku"], ["1"]])
+    r = client.post("/jobs", data={"skus": ""}, files={"file": ("a.xlsx", data, XLSX_MIME)},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    assert seen == {"on_loop": False}
+
+
+def test_api_has_top_level_counts(client, finished_job):
+    body = client.get(f"/api/jobs/{finished_job}").json()
+    assert body["counts"] == body["job"]["counts"]
+    assert body["counts"]["ok"] == 2 and body["counts"]["err"] == 1
