@@ -1,0 +1,28 @@
+services:
+  dns-cards:
+    image: dns-cards:1.0
+    build: .
+    restart: unless-stopped
+    init: true            # подбирает «зомби» Chromium и LibreOffice
+    shm_size: 1gb
+    ports:
+      - "8000:8000"
+    volumes:
+      - dns-cards-data:/data
+    # Песочница Chromium без --privileged и без SYS_ADMIN: профиль Docker
+    # по умолчанию + разрешены clone/unshare/setns (пространства имён).
+    security_opt:
+      - seccomp=./seccomp/chromium.json
+    environment:
+      DATA_DIR: /data
+      CATALOG_PREFIX: ${CATALOG_PREFIX:-https://www.dns-shop.ru/catalog/i}
+      ALLOWED_DOMAIN: ${ALLOWED_DOMAIN:-dns-shop.ru}
+      PAUSE_MIN: ${PAUSE_MIN:-3}
+      PAUSE_MAX: ${PAUSE_MAX:-7}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      CHROMIUM_SANDBOX: ${CHROMIUM_SANDBOX:-1}
+      MAX_DOWNLOAD_MB: ${MAX_DOWNLOAD_MB:-20}
+      MAX_IMAGE_PIXELS: ${MAX_IMAGE_PIXELS:-40000000}
+
+volumes:
+  dns-cards-data:

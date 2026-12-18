@@ -1,0 +1,28 @@
+# Сквозная проверка: docker compose -f docker-compose.yml -f docker-compose.e2e.yml ...
+# Запускается из scripts/e2e.sh. Тестовый сайт работает в том же образе.
+services:
+  testsite:
+    image: dns-cards:1.0
+    command: ["python", "/e2e/scripts/e2e_site.py", "/e2e/fixtures", "8080", "http://testsite:8080"]
+    volumes:
+      - ./scripts:/e2e/scripts:ro
+      - ./tests/fixtures:/e2e/fixtures:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/product/abc123/test-pylesos/', timeout=3)"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  dns-cards:
+    ports: !override
+      - "${E2E_PORT:-18000}:8000"
+    environment:
+      CATALOG_PREFIX: http://testsite:8080/catalog/i
+      ALLOWED_DOMAIN: testsite
+      ALLOW_HTTP_FOR_TESTS: "1"
+      PAUSE_MIN: "0"
+      PAUSE_MAX: "0"
+    depends_on:
+      testsite:
+        condition: service_healthy
+

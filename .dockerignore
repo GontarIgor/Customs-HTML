@@ -1,0 +1,16 @@
+.venv
+.git
+.gitignore
+.superpowers
+.pytest_cache
+tests
+docs
+scripts
+seccomp
+**/__pycache__
+**/*.pyc
+*.md
+Dockerfile
+.dockerignore
+docker-compose*.yml
+data
