@@ -304,3 +304,36 @@ def test_header_delete_keeps_file_for_existing_jobs(client):
     r = client.post("/jobs", data={"skus": "111", "header_id": str(header["id"])})
     assert r.status_code == 400 and "Выбранная шапка не найдена" in r.text
     assert client.post(f"/headers/{header['id']}/delete").status_code == 404
+
+
+def test_zip_stored_streamed_from_temp_file(client, finished_job):
+    folder = client.app.state.worker.job_dir(finished_job)
+    before = {p for p in folder.rglob("*")}
+    r = client.get(f"/jobs/{finished_job}/zip")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+    zf = zipfile.ZipFile(io.BytesIO(r.content))
+    pdfs = [i for i in zf.infolist() if i.filename.endswith(".pdf")]
+    assert pdfs and all(i.compress_type == zipfile.ZIP_STORED for i in pdfs)
+    assert {p for p in folder.rglob("*")} == before  # временный архив удалён
+
+
+def test_pdf_served_as_file(client, finished_job):
+    r = client.get(f"/jobs/{finished_job}/pdf/111")
+    assert r.status_code == 200 and "last-modified" in r.headers
+
+
+def test_files_only_for_ok_items(client, finished_job):
+    folder = client.app.state.worker.job_dir(finished_job)
+    (folder / "pdf" / "333.pdf").write_bytes(pdf_bytes())   # остаток прошлой попытки
+    assert client.get(f"/jobs/{finished_job}/pdf/333").status_code == 404
+    names = zipfile.ZipFile(io.BytesIO(client.get(f"/jobs/{finished_job}/zip").content)).namelist()
+    assert "pdf/333.pdf" not in names and "pdf/111.pdf" in names
+
+
+def test_zip_and_xlsx_nothing_ready_russian_message(client):
+    r = client.post("/jobs", data={"skus": "1"}, follow_redirects=False)
+    for suffix in ("/zip", "/xlsx"):
+        resp = client.get(r.headers["location"] + suffix)
+        assert resp.status_code == 404
+        assert "Готовых карточек пока нет" in resp.text
+        assert resp.headers["content-type"].startswith("text/plain")

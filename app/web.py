@@ -1,6 +1,7 @@
 """FastAPI: страницы и JSON."""
 import io
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -9,9 +10,11 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, PlainTextResponse,
+                               RedirectResponse, Response)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from openpyxl import load_workbook
@@ -32,6 +35,7 @@ MAX_XLSX_ROWS = 5000
 HEADER_EXTENSIONS = {".pdf", ".docx", ".doc", ".odt", ".rtf"}
 SKU_COLUMNS = {"sku", "code", "код", "код товара"}
 MAX_SKIPPED = 20
+NOTHING_READY = "Готовых карточек пока нет: дождитесь, когда хотя бы один товар будет в статусе «Готово»."
 
 templates = Jinja2Templates(directory=str(BASE / "templates"))
 
@@ -227,40 +231,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return RedirectResponse(f"/jobs/{job_id}", status_code=303)
 
     # --- файлы
+    def ok_skus(state, job_id) -> list[str]:
+        return [i["sku"] for i in state.db.items(job_id) if i["status"] == "ok"]
+
+    def nothing_ready():
+        return PlainTextResponse(NOTHING_READY, status_code=404)
+
     @app.get("/jobs/{job_id}/pdf/{sku:path}")
     def pdf(request: Request, job_id: str, sku: str):
         get_job(request, job_id)
         state = request.app.state
-        if sku not in {i["sku"] for i in state.db.items(job_id)}:
+        if sku not in ok_skus(state, job_id):
             raise HTTPException(404)
         pdf_dir = (state.worker.job_dir(job_id) / "pdf").resolve()
         path = (pdf_dir / f"{safe_filename(sku)}.pdf").resolve()
         if path.parent != pdf_dir or not path.is_file():
             raise HTTPException(404)
         name = f"{safe_filename(sku)}.pdf"
-        return Response(path.read_bytes(), media_type="application/pdf",
-                        headers={"Content-Disposition": f'inline; filename="{name}"'})
+        return FileResponse(path, media_type="application/pdf",
+                            headers={"Content-Disposition": f'inline; filename="{name}"'})
 
     @app.get("/jobs/{job_id}/zip")
     def zip_all(request: Request, job_id: str):
         get_job(request, job_id)
-        folder = request.app.state.worker.job_dir(job_id)
-        files = []
+        state = request.app.state
+        folder = state.worker.job_dir(job_id)
         pdf_dir = folder / "pdf"
-        if pdf_dir.is_dir():
-            files += [(p, f"pdf/{p.name}") for p in sorted(pdf_dir.glob("*.pdf"))
-                      if not p.name.startswith(".") and p.is_file()]
+        files = []
+        for sku in ok_skus(state, job_id):
+            path = pdf_dir / f"{safe_filename(sku)}.pdf"
+            if path.is_file():
+                files.append((path, f"pdf/{path.name}", zipfile.ZIP_STORED))
         if not files:
-            raise HTTPException(404)
+            return nothing_ready()
         for extra in ("errors.txt", "images_report.txt"):
             if (folder / extra).is_file():
-                files.append((folder / extra, extra))
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for path, arcname in files:
-                zf.write(path, arcname)
-        return Response(buf.getvalue(), media_type="application/zip",
-                        headers={"Content-Disposition": f'attachment; filename="cards_{job_id}.zip"'})
+                files.append((folder / extra, extra, zipfile.ZIP_DEFLATED))
+        fd, name = tempfile.mkstemp(prefix=".cards-", suffix=".zip", dir=folder)
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(name, "w") as zf:
+                for path, arcname, method in files:
+                    zf.write(path, arcname, compress_type=method)
+        except BaseException:
+            os.unlink(name)
+            raise
+        return FileResponse(
+            name, media_type="application/zip", filename=f"cards_{job_id}.zip",
+            background=BackgroundTask(os.unlink, name))
 
     @app.get("/jobs/{job_id}/xlsx")
     def xlsx(request: Request, job_id: str):
@@ -276,7 +294,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if isinstance(data, dict) and data:
                 products.append(data)
         if not products:
-            raise HTTPException(404)
+            return nothing_ready()
         with tempfile.TemporaryDirectory() as tmp:
             path = save_products_xlsx(products, Path(tmp) / "products.xlsx")
             content = path.read_bytes()
