@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Шапки{% endblock %}
+{% block content %}
+<h1>Шапки</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if headers %}
+<table>
+  <thead><tr><th>Название</th><th>Дата</th><th></th></tr></thead>
+  <tbody>
+  {% for h in headers %}
+    <tr>
+      <td>{{ h.name }}</td>
+      <td>{{ h.created_at[:19]|replace("T", " ") }}</td>
+      <td>
+        <form method="post" action="/headers/{{ h.id }}/delete" onsubmit="return confirm('Удалить шапку?');">
+          <button type="submit">Удалить</button>
+        </form>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="hint">Шапок пока нет.</p>
+{% endif %}
+
+<form method="post" action="/headers" enctype="multipart/form-data" class="card">
+  <h2>Добавить шапку</h2>
+  <label for="name">Название</label>
+  <input id="name" type="text" name="name" value="{{ name or '' }}" required>
+  <label for="file">Файл (.pdf, .docx, .doc, .odt, .rtf; до 10 МБ)</label>
+  <input id="file" type="file" name="file" accept=".pdf,.docx,.doc,.odt,.rtf" required>
+  <button type="submit" class="primary">Загрузить</button>
+</form>
+{% endblock %}
