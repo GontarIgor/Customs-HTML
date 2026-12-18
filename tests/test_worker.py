@@ -1,0 +1,232 @@
+import io
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from PIL import Image
+
+from app import worker as worker_mod
+from app.config import Settings
+from app.core.product import FetchError
+from app.db import Db
+from app.worker import Worker
+
+
+def jpeg(color=(200, 30, 30)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 30), color).save(buf, "JPEG")
+    return buf.getvalue()
+
+
+class FakeFetcher:
+    def __init__(self, fail=None, log=None):
+        self.fail = fail or {}
+        self.started = False
+        self.closed = False
+        self.log = log if log is not None else []
+
+    def start(self):
+        self.started = True
+
+    def close(self):
+        self.closed = True
+
+    def fetch(self, code):
+        self.log.append(code)
+        if code in self.fail:
+            raise self.fail[code]
+        url = f"https://dns-shop.ru/i/{code}.jpg"
+        return {"url": f"https://dns-shop.ru/product/{code}/", "name": f"Товар {code}", "brand": "B",
+                "sku": code, "availability": "", "description": "d", "image": url, "images": [url],
+                "characteristics": {"Цвет": "красный"},
+                "documents": [{"title": "Инструкция", "url": "https://dns-shop.ru/d.pdf", "details": ""}],
+                "code": code, "image_report": [{"url": url, "px": "40x30"}],
+                "_image_bytes": {url: jpeg()}}
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(data_dir=tmp_path / "data", catalog_prefix="https://www.dns-shop.ru/catalog/i",
+                    allowed_domain="dns-shop.ru", pause_min=0, pause_max=0, retention_days=30,
+                    chromium_sandbox=True, browser_channel=None, max_download_mb=20,
+                    max_image_pixels=40_000_000)
+
+
+@pytest.fixture
+def db(settings):
+    return Db(settings.data_dir / "app.db")
+
+
+@pytest.fixture
+def fetchers():
+    return []
+
+
+@pytest.fixture
+def worker_factory(db, settings, fetchers):
+    def make(sleep=lambda s: None, fail=None, log=None):
+        def factory():
+            f = FakeFetcher(fail, log)
+            fetchers.append(f)
+            return f
+        return Worker(db, settings, factory, sleep=sleep)
+    return make
+
+
+def run_until_idle(w):
+    w.start()
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if w.db.next_item() is None and not w.db._all("SELECT 1 FROM items WHERE status='run'"):
+            break
+        time.sleep(0.02)
+    w.stop()
+
+
+def test_two_jobs_processed_in_order_with_global_pause(db, worker_factory, settings):
+    j1 = db.create_job(["1", "2"], "10.0.0.1", None)
+    j2 = db.create_job(["3"], "10.0.0.2", None)
+    sleeps, log = [], []
+    run_until_idle(worker_factory(sleep=sleeps.append, log=log))
+    assert [i["status"] for i in db.items(j1) + db.items(j2)] == ["ok"] * 3
+    assert log == ["1", "2", "3"]
+    assert len(sleeps) == 2
+    assert (settings.data_dir / "jobs" / j1 / "pdf" / "1.pdf").exists()
+    item = db.items(j1)[0]
+    assert item["name"] == "Товар 1" and item["photos_found"] == 1 and item["photos_loaded"] == 1
+    assert "Товар 1" in item["data_json"] and "_image_bytes" not in item["data_json"]
+    assert db.job(j1)["state"] == "done"
+    report = (settings.data_dir / "jobs" / j1 / "images_report.txt").read_text(encoding="utf-8")
+    assert "40x30" in report
+
+
+def test_pdf_failure_is_error_not_success(db, worker_factory, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("не получилось\nвторая строка")
+    monkeypatch.setattr(worker_mod, "save_product_pdf", boom)
+    j = db.create_job(["1"], "ip", None)
+    run_until_idle(worker_factory())
+    item = db.items(j)[0]
+    assert item["status"] == "err" and item["message"] == "не получилось"
+
+
+def test_fetch_error_message_kept_short(db, worker_factory, settings):
+    j = db.create_job(["1", "2"], "ip", None)
+    run_until_idle(worker_factory(fail={"1": FetchError("Сайт отклонил запрос (HTTP 403)")}))
+    items = db.items(j)
+    assert items[0]["status"] == "err"
+    assert items[0]["message"] == "Сайт отклонил запрос (HTTP 403)"
+    assert items[1]["status"] == "ok"
+    errors = (settings.data_dir / "jobs" / j / "errors.txt").read_text(encoding="utf-8")
+    assert errors.strip() == "1\tСайт отклонил запрос (HTTP 403)"
+
+
+def test_errors_file_removed_after_retry_success(db, worker_factory, settings):
+    j = db.create_job(["1"], "ip", None)
+    run_until_idle(worker_factory(fail={"1": FetchError("x")}))
+    assert (settings.data_dir / "jobs" / j / "errors.txt").exists()
+    db.retry_failed(j)
+    run_until_idle(worker_factory())
+    assert db.items(j)[0]["status"] == "ok"
+    assert not (settings.data_dir / "jobs" / j / "errors.txt").exists()
+
+
+def test_running_items_resumed_after_restart(db, worker_factory):
+    j = db.create_job(["1"], "ip", None)
+    db.set_item(j, 0, status="run")
+    assert db.job(j)["state"] == "running"
+    run_until_idle(worker_factory())   # start() делает reset_running
+    assert db.items(j)[0]["status"] == "ok"
+
+
+def test_reset_running(db):
+    j = db.create_job(["1"], "ip", None)
+    db.set_item(j, 0, status="run")
+    db.reset_running()
+    assert db.items(j)[0]["status"] == "wait"
+
+
+def test_stop_and_retry(db):
+    j = db.create_job(["1", "2"], "ip", None)
+    db.stop_job(j)
+    assert {i["status"] for i in db.items(j)} == {"stopped"}
+    assert db.job(j)["state"] == "stopped"
+    db.set_item(j, 0, status="err", message="m")
+    assert db.retry_failed(j) == 2
+    assert db.items(j)[0]["message"] == ""
+    assert db.job(j)["state"] == "queued"
+
+
+def test_stop_does_not_touch_running(db):
+    j = db.create_job(["1", "2"], "ip", None)
+    db.set_item(j, 0, status="run")
+    db.stop_job(j)
+    assert [i["status"] for i in db.items(j)] == ["run", "stopped"]
+
+
+def test_job_counts_and_list(db):
+    a = db.create_job(["1", "2"], "ip", None)
+    b = db.create_job(["3"], "ip", None)
+    db.set_item(a, 0, status="ok")
+    assert db.job(a)["counts"] == {"wait": 1, "run": 0, "ok": 1, "err": 0, "stopped": 0}
+    assert [j["id"] for j in db.list_jobs()] == [b, a]
+    assert db.job("nope") is None
+
+
+def test_retention_removes_files(db, worker_factory, settings):
+    old = db.create_job(["1"], "ip", None)
+    new = db.create_job(["2"], "ip", None)
+    for j in (old, new):
+        (settings.data_dir / "jobs" / j).mkdir(parents=True)
+    past = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+    db._exec("UPDATE jobs SET created_at=? WHERE id=?", (past, old))
+    w = worker_factory()
+    w.cleanup()
+    assert db.job(old) is None and db.items(old) == []
+    assert not (settings.data_dir / "jobs" / old).exists()
+    assert db.job(new) is not None and (settings.data_dir / "jobs" / new).exists()
+
+
+def test_fetcher_restarted_after_three_consecutive_errors(db, worker_factory, fetchers):
+    db.create_job(["1", "2", "3", "4"], "ip", None)
+    err = FetchError("плохо")
+    run_until_idle(worker_factory(fail={"1": err, "2": err, "3": err}))
+    assert len(fetchers) == 2
+    assert fetchers[0].closed
+
+
+def test_header_missing_file_is_error(db, worker_factory, settings):
+    h = db.add_header("шапка", settings.data_dir / "headers" / "nope.pdf")
+    j = db.create_job(["1"], "ip", h)
+    run_until_idle(worker_factory())
+    item = db.items(j)[0]
+    assert item["status"] == "err" and item["message"] == "Файл шапки не найден"
+
+
+def test_header_used(db, worker_factory, settings, monkeypatch):
+    path = settings.data_dir / "headers" / "h.pdf"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"%PDF")
+    seen = {}
+    def fake(info, p, pictures, header_pdf, *a, **k):
+        seen["header"] = header_pdf
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+    monkeypatch.setattr(worker_mod, "save_product_pdf", fake)
+    j = db.create_job(["1"], "ip", db.add_header("h", path))
+    run_until_idle(worker_factory())
+    assert db.items(j)[0]["status"] == "ok" and seen["header"] == path
+
+
+def test_headers_crud(db):
+    h = db.add_header("a", "/x/a.pdf")
+    assert db.get_header(h)["name"] == "a" and len(db.list_headers()) == 1
+    db.delete_header(h)
+    assert db.get_header(h) is None
+
+
+def test_fetcher_closed_on_stop(db, worker_factory, fetchers):
+    db.create_job(["1"], "ip", None)
+    run_until_idle(worker_factory())
+    assert fetchers[0].closed

@@ -1,0 +1,183 @@
+"""Фоновый поток: одна общая очередь, один браузер, общая пауза."""
+import json
+import logging
+import random
+import shutil
+import threading
+import time
+from pathlib import Path
+
+from app.core.images import prepare_pictures
+from app.core.pdf import save_product_pdf
+from app.core.sku import safe_filename
+
+log = logging.getLogger(__name__)
+
+MAX_CONSECUTIVE_ERRORS = 3
+CLEANUP_INTERVAL = 3600
+HEADER_MISSING = "Файл шапки не найден"
+
+
+def short_message(error) -> str:
+    text = str(error).strip() or error.__class__.__name__
+    return text.splitlines()[0][:200]
+
+
+class Worker:
+    def __init__(self, db, s, fetcher_factory, sleep=time.sleep):
+        self.db = db
+        self.s = s
+        self.fetcher_factory = fetcher_factory
+        self.sleep = sleep
+        self._fetcher = None
+        self._wake = threading.Event()
+        self._stop = False
+        self._thread = None
+        self._fetched_before = False
+        self._last_fetch_end = 0.0
+        self._consecutive_errors = 0
+        self._last_cleanup = 0.0
+
+    # --- управление потоком
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self.db.reset_running()
+        self._stop = False
+        self._thread = threading.Thread(target=self._loop, name="worker", daemon=True)
+        self._thread.start()
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def stop(self) -> None:
+        self._stop = True
+        self._wake.set()
+        thread = self._thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=30)
+        self._close_fetcher()
+
+    def _loop(self) -> None:
+        while not self._stop:
+            try:
+                if time.monotonic() - self._last_cleanup >= CLEANUP_INTERVAL or not self._last_cleanup:
+                    self._last_cleanup = time.monotonic()
+                    self.cleanup()
+                item = self.db.next_item()
+                if item is None:
+                    self._wake.wait(1)
+                    self._wake.clear()
+                    continue
+                self._process(item)
+            except Exception:
+                log.exception("Ошибка в цикле обработчика")
+                self._wake.wait(1)
+
+    # --- хранение
+    def cleanup(self) -> None:
+        for job_id in self.db.delete_jobs_older(self.s.retention_days):
+            shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
+
+    def job_dir(self, job_id: str) -> Path:
+        return Path(self.s.data_dir) / "jobs" / job_id
+
+    # --- обработка
+    def _close_fetcher(self) -> None:
+        fetcher, self._fetcher = self._fetcher, None
+        if fetcher is not None:
+            try:
+                fetcher.close()
+            except Exception:
+                log.exception("Не удалось закрыть браузер")
+
+    def _get_fetcher(self):
+        if self._fetcher is None:
+            fetcher = self.fetcher_factory()
+            fetcher.start()
+            self._fetcher = fetcher
+        return self._fetcher
+
+    def _pause(self) -> None:
+        if self._fetched_before:
+            wanted = random.uniform(self.s.pause_min, self.s.pause_max)
+            self.sleep(max(0.0, wanted - (time.monotonic() - self._last_fetch_end)))
+
+    def _process(self, item: dict) -> None:
+        job_id, pos, sku = item["job_id"], item["pos"], item["sku"]
+        self.db.set_item(job_id, pos, status="run", message="")
+        failed = False
+        try:
+            fields = self._build(job_id, sku)
+            self.db.set_item(job_id, pos, status="ok", message="", **fields)
+        except Exception as error:
+            failed = True
+            log.warning("Товар %s (задание %s): %s", sku, job_id, error)
+            self.db.set_item(job_id, pos, status="err", message=short_message(error))
+        self._consecutive_errors = self._consecutive_errors + 1 if failed else 0
+        if self._consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+            log.warning("%d ошибок подряд — перезапуск браузера", self._consecutive_errors)
+            self._consecutive_errors = 0
+            self._close_fetcher()
+        try:
+            self._write_reports(job_id)
+        except Exception:
+            log.exception("Не удалось записать отчёты задания %s", job_id)
+
+    def _build(self, job_id: str, sku: str) -> dict:
+        header_pdf = None
+        job = self.db.job(job_id)
+        if job and job["header_id"] is not None:
+            header = self.db.get_header(job["header_id"])
+            header_pdf = Path(header["pdf_path"]) if header else None
+            if header_pdf is None or not header_pdf.is_file():
+                raise RuntimeError(HEADER_MISSING)
+
+        fetcher = self._get_fetcher()
+        self._pause()
+        self._fetched_before = True
+        try:
+            info = fetcher.fetch(sku)
+        finally:
+            self._last_fetch_end = time.monotonic()
+
+        raw = info.get("_image_bytes") or {}
+        images, errors, _dups = prepare_pictures(raw, info.get("images") or [], self.s.max_image_pixels)
+        report = list(info.get("image_report") or []) + errors
+        self._save_images_report(job_id, sku, report)
+        pictures = images
+        path = self.job_dir(job_id) / "pdf" / f"{safe_filename(sku)}.pdf"
+        save_product_pdf(info, path, pictures, header_pdf)
+        public = {k: v for k, v in info.items() if not str(k).startswith("_")}
+        return {
+            "name": info.get("name") or "",
+            "photos_found": len(images),
+            "photos_loaded": len(pictures),
+            "docs_json": json.dumps(info.get("documents") or [], ensure_ascii=False),
+            "data_json": json.dumps(public, ensure_ascii=False),
+        }
+
+    # --- отчёты
+    def _save_images_report(self, job_id: str, sku: str, report: list) -> None:
+        """Отчёт по фото всего задания: блок на каждый SKU, перезаписывается по текущему состоянию."""
+        folder = self.job_dir(job_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        part = folder / f".images_{safe_filename(sku)}.txt"
+        lines = []
+        for row in report:
+            detail = row.get("px") or row.get("error") or ""
+            lines.append(f"{sku}\t{row.get('url', '')}\t{detail}")
+        part.write_text("\n".join(lines), encoding="utf-8")
+
+    def _write_reports(self, job_id: str) -> None:
+        folder = self.job_dir(job_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        errors = [f"{i['sku']}\t{i['message']}" for i in self.db.items(job_id) if i["status"] == "err"]
+        errors_file = folder / "errors.txt"
+        if errors:
+            errors_file.write_text("\n".join(errors) + "\n", encoding="utf-8")
+        else:
+            errors_file.unlink(missing_ok=True)
+        parts = sorted(folder.glob(".images_*.txt"))
+        text = "\n".join(p.read_text(encoding="utf-8") for p in parts if p.stat().st_size)
+        (folder / "images_report.txt").write_text(text + ("\n" if text else ""), encoding="utf-8")
