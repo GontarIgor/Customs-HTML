@@ -344,3 +344,17 @@ def test_health_reports_browser_launch_failure(client):
     r = client.get("/health")
     assert r.status_code == 503
     assert r.json() == {"status": "error", "worker": False, "browser": False}
+
+
+def test_logging_configured_and_job_creation_logged(tmp_path, monkeypatch, caplog):
+    import logging
+    monkeypatch.setattr(logging.root, "handlers", [])
+    monkeypatch.setattr(logging.root, "level", logging.WARNING)
+    with TestClient(create_app(make_settings(tmp_path))) as c:
+        assert logging.root.handlers and logging.root.level == logging.INFO
+        fmt = logging.root.handlers[0].formatter._fmt
+        assert "asctime" in fmt and "levelname" in fmt and "name" in fmt
+        logging.root.addHandler(caplog.handler)
+        r = c.post("/jobs", data={"skus": "111 222"}, follow_redirects=False)
+    job_id = r.headers["location"].rsplit("/", 1)[1]
+    assert f"job created id={job_id} ip=testclient n=2" in caplog.text

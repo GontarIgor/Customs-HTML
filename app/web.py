@@ -1,6 +1,7 @@
 """FastAPI: страницы и JSON."""
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -38,6 +39,14 @@ MAX_SKIPPED = 20
 NOTHING_READY = "Готовых карточек пока нет: дождитесь, когда хотя бы один товар будет в статусе «Готово»."
 
 templates = Jinja2Templates(directory=str(BASE / "templates"))
+log = logging.getLogger(__name__)
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+def configure_logging() -> None:
+    root = logging.getLogger()
+    if not root.handlers:
+        logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
 
 
 class UserError(Exception):
@@ -108,6 +117,7 @@ def valid_job_id(job_id: str) -> str:
 def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        configure_logging()
         s = settings or load_settings()
         s.data_dir = Path(s.data_dir)
         s.data_dir.mkdir(parents=True, exist_ok=True)
@@ -183,6 +193,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             hid = int(header_id)
         ip = request.client.host if request.client else ""
         job_id = state.db.create_job(valid, ip, hid)
+        log.info("job created id=%s ip=%s n=%d", job_id, ip, len(valid))
         state.worker.wake()
         url = f"/jobs/{job_id}"
         if invalid:
