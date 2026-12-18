@@ -358,3 +358,13 @@ def test_logging_configured_and_job_creation_logged(tmp_path, monkeypatch, caplo
         r = c.post("/jobs", data={"skus": "111 222"}, follow_redirects=False)
     job_id = r.headers["location"].rsplit("/", 1)[1]
     assert f"job created id={job_id} ip=testclient n=2" in caplog.text
+
+
+def test_dates_shown_with_utc_suffix(client):
+    import re
+    client.post("/jobs", data={"skus": "1"}, follow_redirects=False)
+    client.post("/headers", files={"file": ("h.pdf", pdf_bytes(), "application/pdf")},
+                data={"name": "x"}, follow_redirects=False)
+    stamp = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC"
+    assert re.search(stamp, client.get("/").text)
+    assert re.search(stamp, client.get("/headers").text)

@@ -24,7 +24,7 @@
   <tbody>
   {% for j in jobs %}
     <tr>
-      <td>{{ j.created_at[:19]|replace("T", " ") }}</td>
+      <td>{{ j.created_at[:19]|replace("T", " ") }} UTC</td>
       <td>{{ j.client_ip or "—" }}</td>
       <td>{{ j.counts.values()|sum }}</td>
       <td>
