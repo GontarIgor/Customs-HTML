@@ -1,11 +1,15 @@
 """Шапка: Word -> PDF через LibreOffice, обрезка, наложение."""
+import logging
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
 
 import pymupdf as fitz
+
+log = logging.getLogger(__name__)
 
 CONVERT_TIMEOUT = 120
 WORD_EXTENSIONS = (".docx", ".doc", ".dotx", ".rtf", ".odt")
@@ -29,16 +33,30 @@ def _docx_to_pdf(src: Path, work_dir: Path) -> Path:
         raise HeaderError("Не удалось преобразовать шапку: LibreOffice не найден.")
     with tempfile.TemporaryDirectory(prefix="lo-profile-") as profile:
         try:
-            subprocess.run(
+            # Своя группа процессов: при зависании убиваем soffice вместе с дочерними.
+            proc = subprocess.Popen(
                 [soffice, f"-env:UserInstallation=file://{Path(profile).resolve()}",
                  "--headless", "--convert-to", "pdf",
                  "--outdir", str(work_dir.resolve()), str(src.resolve())],
-                check=True, capture_output=True, timeout=CONVERT_TIMEOUT,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired:
-            raise HeaderError("Не удалось преобразовать шапку в PDF: превышено время ожидания.")
         except Exception as error:
             raise HeaderError(f"Не удалось преобразовать шапку в PDF: {error.__class__.__name__}")
+        try:
+            _out, err = proc.communicate(timeout=CONVERT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            log.warning("LibreOffice: превышено время ожидания (%s с), процесс остановлен", CONVERT_TIMEOUT)
+            raise HeaderError("Не удалось преобразовать шапку в PDF: превышено время ожидания.")
+        if proc.returncode != 0:
+            log.warning("LibreOffice завершился с кодом %s: %s", proc.returncode,
+                        err.decode("utf-8", "replace").strip()[:2000])
+            raise HeaderError("Не удалось преобразовать шапку в PDF: ошибка LibreOffice.")
     if not target.exists():
         raise HeaderError("Не удалось преобразовать шапку в PDF: файл повреждён или не поддерживается.")
     return target

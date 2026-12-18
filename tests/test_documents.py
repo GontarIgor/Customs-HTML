@@ -122,3 +122,48 @@ def test_xlsx_safe(tmp_path):
     assert "AB" in row and "'=HYPERLINK(1)" in row
     assert "Хар: F" in [c.value for c in ws[1]]
     assert "s" not in row
+
+
+def test_xlsx_escapes_only_formulas(tmp_path):
+    p = save_products_xlsx(
+        [{"code": "1", "characteristics": {"Темп.": "-20 °C", "Тел.": "+7 900", "A": "@x",
+                                           "F": "=1+1"}}], tmp_path / "t.xlsx")
+    row = [c.value for c in openpyxl.load_workbook(p).active[2]]
+    assert "-20 °C" in row and "+7 900" in row and "@x" in row and "'=1+1" in row
+
+
+def _fake_soffice(tmp_path, body):
+    script = tmp_path / "soffice"
+    script.write_text("#!/bin/sh\n" + body + "\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+def test_soffice_timeout_kills_process_group(tmp_path, monkeypatch):
+    import os
+    import app.core.header as header
+    monkeypatch.setattr(header, "_find_soffice", lambda: _fake_soffice(tmp_path, "sleep 30 & wait"))
+    monkeypatch.setattr(header, "CONVERT_TIMEOUT", 0.5)
+    killed = []
+    real_killpg = os.killpg
+
+    def spy(pgid, sig):
+        killed.append(pgid)
+        real_killpg(pgid, sig)
+    monkeypatch.setattr(header.os, "killpg", spy)
+    src = tmp_path / "h.docx"
+    src.write_bytes(b"x")
+    with pytest.raises(HeaderError, match="превышено время ожидания"):
+        prepare_header(src, tmp_path / "out")
+    assert len(killed) == 1
+
+
+def test_soffice_failure_logs_stderr(tmp_path, monkeypatch, caplog):
+    import app.core.header as header
+    monkeypatch.setattr(header, "_find_soffice",
+                        lambda: _fake_soffice(tmp_path, "echo 'javaldx boom' >&2; exit 3"))
+    src = tmp_path / "h.docx"
+    src.write_bytes(b"x")
+    with pytest.raises(HeaderError):
+        prepare_header(src, tmp_path / "out")
+    assert "javaldx boom" in caplog.text
