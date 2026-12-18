@@ -332,3 +332,25 @@ def test_failed_placeholder_probe_cached_per_host(settings):
     assert b._placeholder_hash(None, url) is None
     assert b._placeholder_hash(None, url.replace("aaa", "bbb")) is None
     assert len(calls) == 1
+
+
+def test_network_failure_message_is_russian(settings):
+    settings.catalog_prefix = "http://127.0.0.1:1/catalog/i"
+    f = ProductFetcher(settings, fast=True)
+    f.start()
+    try:
+        with pytest.raises(FetchError) as exc:
+            f.fetch("5")
+    finally:
+        f.close()
+    assert exc.value.short_message.startswith("Сайт недоступен")
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("Page.goto: net::ERR_CERT_AUTHORITY_INVALID at https://x/", "сертификат"),
+    ("Page.goto: net::ERR_NAME_NOT_RESOLVED at https://x/", "Сайт недоступен"),
+    ("Page.goto: Timeout 30000ms exceeded.", "не ответил"),
+])
+def test_network_errors_translated(raw, expected):
+    from app.core.product import friendly_error
+    assert expected in friendly_error(raw)

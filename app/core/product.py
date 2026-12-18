@@ -19,6 +19,23 @@ from app.core.parse import (
 )
 from app.core.sku import build_product_url
 
+CERT_MESSAGE = ("Не доверен сертификат сайта (корпоративный прокси?): положите корневой "
+                "сертификат прокси в certs/proxy-ca.crt и перезапустите сервис")
+UNREACHABLE_MESSAGE = "Сайт недоступен"
+TIMEOUT_MESSAGE = "Сайт не ответил вовремя"
+
+
+def friendly_error(text: str) -> str:
+    """Понятное сообщение для частых сетевых ошибок браузера; прочее — как есть."""
+    if "net::ERR_CERT_" in text or "ERR_SSL" in text:
+        return CERT_MESSAGE
+    if "Timeout" in text and "exceeded" in text:
+        return TIMEOUT_MESSAGE
+    if "net::ERR_" in text:
+        code = text.split("net::", 1)[1].split()[0]
+        return f"{UNREACHABLE_MESSAGE} ({code})"
+    return text
+
 __all__ = ["FetchError", "ProductFetcher", "merge_documents"]
 
 log = logging.getLogger(__name__)
@@ -59,7 +76,7 @@ class ProductFetcher:
             raise
         except Exception as error:
             log.warning("Ошибка загрузки товара %s: %s", code, error_text(error))
-            raise FetchError(str(error) or error.__class__.__name__) from error
+            raise FetchError(friendly_error(str(error) or error.__class__.__name__)) from error
 
     def _fetch(self, code: str) -> dict:
         s = self.s

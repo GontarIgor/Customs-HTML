@@ -1,3 +1,5 @@
+name: dns-cards
+
 services:
   dns-cards:
     image: dns-cards:1.0
@@ -6,9 +8,10 @@ services:
     init: true            # подбирает «зомби» Chromium и LibreOffice
     shm_size: 1gb
     ports:
-      - "53085:8000"
+      - "${HOST_BIND:-0.0.0.0}:${HOST_PORT:-53085}:8000"
     volumes:
       - dns-cards-data:/data
+      - ./certs:/certs:ro   # proxy-ca.crt корпоративного прокси, если есть
     # Песочница Chromium без --privileged и без SYS_ADMIN: профиль Docker
     # по умолчанию + разрешены clone/unshare/setns (пространства имён).
     security_opt:

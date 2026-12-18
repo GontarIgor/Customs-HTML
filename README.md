@@ -14,7 +14,8 @@
 
 ## Требования
 
-- Linux-сервер x86_64 с Docker Engine 24+ и плагином Docker Compose v2.
+- Linux-сервер x86_64 с Docker Engine 24+ и плагином Docker Compose v2
+  (или ПК с Windows и Docker Desktop — см. «Запуск на ПК с Windows»).
 - Ресурсы (оценка, не замер под нагрузкой): 2 CPU, 2–4 ГБ ОЗУ, 5 ГБ диска
   (образ ≈ 2,7 ГБ в распакованном виде, остальное — данные за срок хранения).
 - Исходящий доступ к `www.dns-shop.ru` и хостам `*.dns-shop.ru` по HTTPS (порт 443),
@@ -37,11 +38,12 @@ curl -s http://localhost:53085/health
 
 Интерфейс: `http://<сервер>:53085/`.
 
-Сборка за корпоративным HTTPS-прокси с подменой сертификатов: корневой сертификат прокси
-передаётся только на время сборки и в образ не попадает:
+Работа за корпоративным HTTPS-прокси с подменой сертификатов: положите корневой
+сертификат прокси (PEM) в `certs/proxy-ca.crt`. При сборке он передаётся как секрет
+и в образ не попадает; при старте контейнера добавляется в доверенные для браузера:
 
 ```sh
-docker build --secret id=build_ca,src=/путь/к/proxy-ca.crt -t dns-cards:1.0 .
+docker build --secret id=build_ca,src=certs/proxy-ca.crt -t dns-cards:1.0 .
 docker compose up -d
 ```
 
@@ -49,6 +51,26 @@ docker compose up -d
 `docker save dns-cards:1.0 | gzip > dns-cards-1.0.tar.gz`, перенести архив и каталог
 с `docker-compose.yml` и `seccomp/`, затем на сервере
 `docker load < dns-cards-1.0.tar.gz && docker compose up -d`.
+
+## Запуск на ПК с Windows
+
+Нужен Docker Desktop (режим WSL2). Скачайте репозиторий (Code → Download ZIP или
+`git clone`), распакуйте и дважды щёлкните:
+
+| Файл | Что делает |
+|---|---|
+| `start.bat` | Проверяет и при необходимости запускает Docker Desktop, собирает образ (первый раз 10–20 мин), запускает сервис и открывает `http://localhost:53085/`. |
+| `stop.bat` | Останавливает сервис. Карточки и шапки сохраняются. |
+| `update.bat` | Обновляет исходники через `git pull` (для ZIP — подсказывает, что скачать) и перезапускает. |
+
+`start.bat` по умолчанию открывает сервис **только для этого компьютера** (`127.0.0.1`).
+Чтобы дать доступ коллегам: в командной строке `set HOST_BIND=0.0.0.0`, затем `start.bat`
+(авторизации нет — только во внутренней сети; Windows спросит разрешение брандмауэра).
+
+За корпоративным прокси с подменой сертификатов положите корневой сертификат прокси
+(PEM) в папку `certs` под именем `proxy-ca.crt`. Он передаётся в сборку как секрет
+(в образ не попадает), а при каждом старте контейнера добавляется в доверенные для
+встроенного браузера. Без него задания падают с ошибкой «Не доверен сертификат сайта».
 
 ## Переменные окружения
 
@@ -74,8 +96,9 @@ docker compose up -d
 | `WORKER_ENABLED` | `1` | `0` отключает обработчик (только для отладки; healthcheck тогда «unhealthy»). |
 | `ALLOW_HTTP_FOR_TESTS` | `0` | Разрешает `http://`-адреса. Только для тестов, в работе не включать. |
 
-Порт на хосте меняется в `ports:` (например `"127.0.0.1:53085:8000"`, чтобы сервис
-слушал только локальный адрес за обратным прокси).
+Порт и адрес на хосте задаются переменными `HOST_PORT` (по умолчанию `53085`) и
+`HOST_BIND` (по умолчанию `0.0.0.0` — все интерфейсы; `127.0.0.1` — только этот
+компьютер, например за обратным прокси).
 
 ## Данные и резервное копирование
 
@@ -89,19 +112,19 @@ docker compose up -d
 
 ```sh
 docker compose stop
-docker run --rm -v dns-service_dns-cards-data:/data -v "$PWD":/backup ubuntu:24.04 \
+docker run --rm -v dns-cards_dns-cards-data:/data -v "$PWD":/backup ubuntu:24.04 \
     tar czf /backup/dns-cards-data-$(date +%F).tar.gz -C /data .
 docker compose start
 ```
 
-Имя тома — `<имя проекта>_dns-cards-data`, по умолчанию имя проекта = имя каталога;
+Имя тома — `dns-cards_dns-cards-data` (имя проекта `dns-cards` задано в `docker-compose.yml`);
 точное имя показывает `docker volume ls`.
 
 Восстановление:
 
 ```sh
 docker compose down
-docker run --rm -v dns-service_dns-cards-data:/data -v "$PWD":/backup ubuntu:24.04 \
+docker run --rm -v dns-cards_dns-cards-data:/data -v "$PWD":/backup ubuntu:24.04 \
     sh -c 'rm -rf /data/* && tar xzf /backup/dns-cards-data-ГГГГ-ММ-ДД.tar.gz -C /data && chown -R 10001:10001 /data'
 docker compose up -d
 ```

@@ -39,6 +39,7 @@ RUN --mount=type=secret,id=build_ca,required=false \
 # Системные библиотеки Chromium (через apt, браузер не скачивается).
 RUN apt-get update \
  && python -m playwright install-deps chromium \
+ && apt-get install -y --no-install-recommends libnss3-tools \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
 # Chromium и headless shell из официального образа Playwright той же версии.
@@ -52,6 +53,9 @@ RUN useradd --uid 10001 --user-group --create-home --shell /usr/sbin/nologin app
 
 WORKDIR /app
 COPY app /app/app
+# Сертификат корпоративного прокси (certs/proxy-ca.crt → /certs) добавляется
+# в хранилище Chromium при каждом старте контейнера.
+COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 USER app
 VOLUME ["/data"]
@@ -60,4 +64,5 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD ["python", "-c", "import json,sys,urllib.request; r=json.load(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)); sys.exit(0 if r.get('status')=='ok' and r.get('worker') and r.get('browser') else 1)"]
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["uvicorn", "app.web:app", "--host", "0.0.0.0", "--port", "8000"]
